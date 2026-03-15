@@ -1,0 +1,520 @@
+﻿
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <vector>
+#include <string>
+#include <cmath>
+#include <filesystem>
+#include <iomanip>
+
+using namespace std;
+namespace fs = std::filesystem;
+
+const fs::path BASE_DIR = fs::absolute(fs::path(__FILE__)).parent_path();
+const string NOISY_CSV = (BASE_DIR / "3D Full Body Humain Gait Walking Dataset (Noisy Values).csv").string();
+const string TRUE_CSV = (BASE_DIR / "3D Full Body Humain Gait Walking Dataset (True Values).csv").string();
+const string OUTPUT_CSV = (BASE_DIR / "EKF_filtered_states.csv").string();
+
+const int NUM_JOINTS = 23;
+const int STATES_PER_JOINT = 12;
+const int TOTAL_STATES = NUM_JOINTS * STATES_PER_JOINT;
+const int MEAS_PER_JOINT = 3;
+const double DT = 0.03333;
+
+const double PI = 3.14159265358979323846;
+const double EPSILON = 1e-8;
+
+
+double manual_sqrt(double x) {
+    if (x < EPSILON) return 0.0;
+    double g = x / 2.0;
+    for (int i = 0; i < 10; i++) g = 0.5 * (g + x / g);
+    return g;
+}
+
+double manual_arctan2(double y, double x) {
+    if (fabs(x) < EPSILON && fabs(y) < EPSILON) return 0.0;
+
+    // Pre-computed table: cordic_angles[i] = atan(2^-i)
+    static const double cordic_angles[15] = {
+        0.78539816339745,   // atan(2^0)  = 45.000°
+        0.46364760900081,   // atan(2^-1) = 26.565°
+        0.24497866312686,   // atan(2^-2) = 14.036°
+        0.12435499454676,   // atan(2^-3) =  7.125°
+        0.06241880999596,   // atan(2^-4) =  3.576°
+        0.03123983343027,   // atan(2^-5) =  1.790°
+        0.01562372862048,   // atan(2^-6) =  0.895°
+        0.00781234106010,   // atan(2^-7) =  0.448°
+        0.00390623013197,   // atan(2^-8) =  0.224°
+        0.00195312251648,   // atan(2^-9) =  0.112°
+        0.00097656218956,   // atan(2^-10)=  0.056°
+        0.00048828121119,   // atan(2^-11)=  0.028°
+        0.00024414062015,   // atan(2^-12)=  0.014°
+        0.00012207031189,   // atan(2^-13)=  0.007°
+        0.00006103515617    // atan(2^-14)=  0.003°
+    };
+
+    double xw = fabs(x);
+    double yw = fabs(y);
+    double angle = 0.0;
+
+    for (int i = 0; i < 15; i++) {
+        double xn, yn;
+        double shift = xw / (double)(1 << i);   // xw * 2^-i  (right-shift)
+        double shify = yw / (double)(1 << i);   // yw * 2^-i
+
+        if (yw > 0.0) {          // rotate clockwise
+            xn = xw + shify;
+            yn = yw - shift;
+            angle += cordic_angles[i];
+        }
+        else {                  // rotate counter-clockwise
+            xn = xw - shify;
+            yn = yw + shift;
+            angle -= cordic_angles[i];
+        }
+        xw = xn;
+        yw = yn;
+    }
+
+    // Quadrant correction
+    if (x < 0.0 && y >= 0.0) angle = PI - angle;
+    else if (x < 0.0 && y < 0.0) angle = -PI + angle;
+    else if (x >= 0.0 && y < 0.0) angle = -angle;
+
+    return angle;
+}
+struct Mat12 {
+    double d[12][12];
+
+    Mat12() {
+        for (int i = 0; i < 12; i++)
+            for (int j = 0; j < 12; j++)
+                d[i][j] = 0.0;
+    }
+
+    Mat12 operator*(const Mat12& o) const {
+        Mat12 r;
+        for (int i = 0; i < 12; i++)
+            for (int j = 0; j < 12; j++)
+                for (int k = 0; k < 12; k++)
+                    r.d[i][j] += d[i][k] * o.d[k][j];
+        return r;
+    }
+
+    Mat12 operator+(const Mat12& o) const {
+        Mat12 r;
+        for (int i = 0; i < 12; i++)
+            for (int j = 0; j < 12; j++)
+                r.d[i][j] = d[i][j] + o.d[i][j];
+        return r;
+    }
+
+    Mat12 transpose() const {
+        Mat12 r;
+        for (int i = 0; i < 12; i++)
+            for (int j = 0; j < 12; j++)
+                r.d[i][j] = d[j][i];
+        return r;
+    }
+};
+
+struct Vec12 {
+    double d[12];
+    Vec12() { for (int i = 0; i < 12; i++) d[i] = 0.0; }
+    Vec12 operator+(const Vec12& o) const {
+        Vec12 r;
+        for (int i = 0; i < 12; i++) r.d[i] = d[i] + o.d[i];
+        return r;
+    }
+};
+
+Vec12 operator*(const Mat12& m, const Vec12& v) {
+    Vec12 r;
+    for (int i = 0; i < 12; i++) {
+        r.d[i] = 0.0;
+        for (int j = 0; j < 12; j++) r.d[i] += m.d[i][j] * v.d[j];
+    }
+    return r;
+}
+
+struct Mat3 {
+    double d[3][3];
+    Mat3() {
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                d[i][j] = 0.0;
+    }
+};
+
+struct Jacobian {
+    double d[3][12];
+    Jacobian() {
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 12; j++)
+                d[i][j] = 0.0;
+    }
+};
+
+struct Spherical { double r, theta, phi; };
+
+Spherical cartToSph(double px, double py, double pz) {
+    Spherical s;
+    s.r = manual_sqrt(px * px + py * py + pz * pz);
+    s.theta = manual_arctan2(py, px);
+    double rho = manual_sqrt(px * px + py * py);
+    s.phi = manual_arctan2(pz, rho);
+    return s;
+}
+
+Mat12 createF(double dt) {
+    Mat12 F;
+    const double dt2 = dt * dt;
+    const double dt3 = dt2 * dt;
+    for (int i = 0; i < 12; i++) F.d[i][i] = 1.0;
+
+    F.d[0][1] = dt;  F.d[0][2] = 0.5 * dt2;  F.d[0][3] = dt3 / 6.0;
+    F.d[1][2] = dt;  F.d[1][3] = 0.5 * dt2;
+    F.d[2][3] = dt;
+
+    F.d[4][5] = dt;  F.d[4][6] = 0.5 * dt2;  F.d[4][7] = dt3 / 6.0;
+    F.d[5][6] = dt;  F.d[5][7] = 0.5 * dt2;
+    F.d[6][7] = dt;
+
+    F.d[8][9] = dt;  F.d[8][10] = 0.5 * dt2;  F.d[8][11] = dt3 / 6.0;
+    F.d[9][10] = dt;  F.d[9][11] = 0.5 * dt2;
+    F.d[10][11] = dt;
+
+    return F;
+}
+
+Mat12 createQ(double dt, double sigma_j) {
+    Mat12 Q;
+    const double dt2 = dt * dt, dt3 = dt2 * dt, dt4 = dt2 * dt2;
+    const double dt5 = dt3 * dt2, dt6 = dt3 * dt3, sj2 = sigma_j * sigma_j;
+
+    auto fillBlock = [&](int b) {
+        Q.d[b + 0][b + 0] = (dt6 / 36.0) * sj2;
+        Q.d[b + 0][b + 1] = Q.d[b + 1][b + 0] = (dt5 / 12.0) * sj2;
+        Q.d[b + 0][b + 2] = Q.d[b + 2][b + 0] = (dt4 / 6.0) * sj2;
+        Q.d[b + 0][b + 3] = Q.d[b + 3][b + 0] = (dt3 / 6.0) * sj2;
+        Q.d[b + 1][b + 1] = (dt4 / 4.0) * sj2;
+        Q.d[b + 1][b + 2] = Q.d[b + 2][b + 1] = (dt3 / 2.0) * sj2;
+        Q.d[b + 1][b + 3] = Q.d[b + 3][b + 1] = (dt2 / 2.0) * sj2;
+        Q.d[b + 2][b + 2] = dt2 * sj2;
+        Q.d[b + 2][b + 3] = Q.d[b + 3][b + 2] = dt * sj2;
+        Q.d[b + 3][b + 3] = sj2;
+        };
+    fillBlock(0); fillBlock(4); fillBlock(8);
+    return Q;
+}
+Jacobian computeJacobian(const Vec12& x) {
+    Jacobian H;
+    double px = x.d[0], py = x.d[4], pz = x.d[8];
+
+    double r = manual_sqrt(px * px + py * py + pz * pz);
+    double rho = manual_sqrt(px * px + py * py);
+    double d2 = px * px + py * py;
+
+    if (r < EPSILON) r = EPSILON;
+    if (rho < EPSILON) rho = EPSILON;
+    if (d2 < EPSILON) d2 = EPSILON;
+
+    double r2 = r * r;
+
+    // Row 0: ∂r/∂x  (only position columns 0, 4, 8)
+    H.d[0][0] = px / r;
+    H.d[0][4] = py / r;
+    H.d[0][8] = pz / r;
+
+    // Row 1: ∂θ/∂x  (only columns 0, 4)
+    H.d[1][0] = -py / d2;
+    H.d[1][4] = px / d2;
+    // H.d[1][8] = 0  (already zero)
+
+    // Row 2: ∂φ/∂x  (columns 0, 4, 8)
+    H.d[2][0] = -(px * pz) / (r2 * rho);
+    H.d[2][4] = -(py * pz) / (r2 * rho);
+    H.d[2][8] = rho / r2;
+
+    return H;
+}
+
+Mat3 computeMeasNoise(double px, double py, double pz, double sigma_cart) {
+    double r = manual_sqrt(px * px + py * py + pz * pz);
+    double rho = manual_sqrt(px * px + py * py);
+    double d2 = px * px + py * py;
+
+    if (r < EPSILON) r = EPSILON;
+    if (rho < EPSILON) rho = EPSILON;
+    if (d2 < EPSILON) d2 = EPSILON;
+
+    double r2 = r * r;
+    double s2 = sigma_cart * sigma_cart;
+
+    // J_pos rows: [∂r/∂p], [∂θ/∂p], [∂φ/∂p]
+    double J[3][3];
+    J[0][0] = px / r;             J[0][1] = py / r;             J[0][2] = pz / r;
+    J[1][0] = -py / d2;           J[1][1] = px / d2;            J[1][2] = 0.0;
+    J[2][0] = -(px * pz) / (r2 * rho); J[2][1] = -(py * pz) / (r2 * rho); J[2][2] = rho / r2;
+
+    // temp = J * (s2 * I) = s2 * J
+    // R_sph = temp * J^T  → R_sph[i][j] = s2 * Σ_k J[i][k]*J[j][k]
+    Mat3 R;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) {
+            R.d[i][j] = 0.0;
+            for (int k = 0; k < 3; k++) R.d[i][j] += s2 * J[i][k] * J[j][k];
+        }
+    return R;
+}
+bool invert3x3(const double A[3][3], double Ainv[3][3]) {
+    double det = A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1])
+        - A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0])
+        + A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+    if (fabs(det) < EPSILON) { det = (det >= 0 ? EPSILON : -EPSILON); }
+    double id = 1.0 / det;
+    Ainv[0][0] = (A[1][1] * A[2][2] - A[1][2] * A[2][1]) * id;
+    Ainv[0][1] = (A[0][2] * A[2][1] - A[0][1] * A[2][2]) * id;
+    Ainv[0][2] = (A[0][1] * A[1][2] - A[0][2] * A[1][1]) * id;
+    Ainv[1][0] = (A[1][2] * A[2][0] - A[1][0] * A[2][2]) * id;
+    Ainv[1][1] = (A[0][0] * A[2][2] - A[0][2] * A[2][0]) * id;
+    Ainv[1][2] = (A[0][2] * A[1][0] - A[0][0] * A[1][2]) * id;
+    Ainv[2][0] = (A[1][0] * A[2][1] - A[1][1] * A[2][0]) * id;
+    Ainv[2][1] = (A[0][1] * A[2][0] - A[0][0] * A[2][1]) * id;
+    Ainv[2][2] = (A[0][0] * A[1][1] - A[0][1] * A[1][0]) * id;
+    return true;
+}
+
+class JointEKF {
+private:
+    Vec12 x;
+    Mat12 P, F, Q;
+    double sigma_cart;
+
+public:
+    JointEKF(const Mat12& F_, const Mat12& Q_, double sigma_meas)
+        : F(F_), Q(Q_), sigma_cart(sigma_meas) {
+        for (int i = 0; i < 12; i++) P.d[i][i] = 1.0;
+    }
+
+    void initialize(double px, double py, double pz) {
+        x.d[0] = px;  x.d[4] = py;  x.d[8] = pz;
+    }
+
+    void predict() {
+        x = F * x;
+        P = F * P * F.transpose() + Q;
+    }
+
+    void update(double r_meas, double theta_meas, double phi_meas) {
+        // Predicted measurement
+        Spherical pred = cartToSph(x.d[0], x.d[4], x.d[8]);
+
+        // Innovation
+        double innov[3];
+        innov[0] = r_meas - pred.r;
+        innov[1] = theta_meas - pred.theta;
+        innov[2] = phi_meas - pred.phi;
+
+        // Angle wrapping
+        while (innov[1] > PI) innov[1] -= 2.0 * PI;
+        while (innov[1] < -PI) innov[1] += 2.0 * PI;
+        while (innov[2] > PI) innov[2] -= 2.0 * PI;
+        while (innov[2] < -PI) innov[2] += 2.0 * PI;
+
+        // Jacobian  H_jac  (3×12)
+        Jacobian H_jac = computeJacobian(x);
+
+        // State-dependent measurement noise  R  (3×3)
+        Mat3 R = computeMeasNoise(x.d[0], x.d[4], x.d[8], sigma_cart);
+
+        // Innovation covariance  S = H_jac * P * H_jac^T + R  (3×3)
+        double S[3][3] = {};
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) {
+                S[i][j] = R.d[i][j];
+                for (int k = 0; k < 12; k++)
+                    for (int l = 0; l < 12; l++)
+                        S[i][j] += H_jac.d[i][k] * P.d[k][l] * H_jac.d[j][l];
+            }
+
+        // Invert S
+        double S_inv[3][3];
+        invert3x3(S, S_inv);
+
+        // Kalman gain  K = P * H_jac^T * S_inv  (12×3)
+        double K[12][3] = {};
+        for (int i = 0; i < 12; i++)
+            for (int j = 0; j < 3; j++)
+                for (int k = 0; k < 12; k++)
+                    for (int l = 0; l < 3; l++)
+                        K[i][j] += P.d[i][k] * H_jac.d[l][k] * S_inv[l][j];
+
+        // State update  x = x + K * innov
+        for (int i = 0; i < 12; i++)
+            for (int j = 0; j < 3; j++)
+                x.d[i] += K[i][j] * innov[j];
+
+        // KH  (12×12)
+        Mat12 KH;
+        for (int i = 0; i < 12; i++)
+            for (int j = 0; j < 12; j++)
+                for (int k = 0; k < 3; k++)
+                    KH.d[i][j] += K[i][k] * H_jac.d[k][j];
+
+        // I - KH
+        Mat12 I_KH;
+        for (int i = 0; i < 12; i++)
+            for (int j = 0; j < 12; j++)
+                I_KH.d[i][j] = (i == j ? 1.0 : 0.0) - KH.d[i][j];
+
+        // Joseph form:  P = (I-KH)*P*(I-KH)^T + K*R*K^T
+        P = I_KH * P * I_KH.transpose();
+
+        for (int i = 0; i < 12; i++)
+            for (int j = 0; j < 12; j++)
+                for (int k = 0; k < 3; k++)
+                    for (int l = 0; l < 3; l++)
+                        P.d[i][j] += K[i][k] * R.d[k][l] * K[j][l];
+    }
+
+    Vec12 getState() const { return x; }
+};
+
+vector<vector<double>> readCSV(const string& filename) {
+    ifstream file(filename);
+    if (!file.is_open()) { cerr << "Cannot open: " << filename << endl; exit(1); }
+    vector<vector<double>> data;
+    string line;
+    getline(file, line);
+    while (getline(file, line)) {
+        vector<double> row;
+        stringstream ss(line);
+        string val;
+        while (getline(ss, val, ',')) row.push_back(stod(val));
+        if ((int)row.size() == NUM_JOINTS * 3) data.push_back(row);
+    }
+    return data;
+}
+
+void writeCSV(const string& filename, const vector<vector<double>>& data) {
+    ofstream file(filename);
+    if (!file.is_open()) return;
+
+    const vector<string> joints = {
+        "pelvis","L5","L3","T12","T8","neck","head",
+        "shoulderRight","upperArmRight","forearmRight","handRight",
+        "shoulderLeft","upperArmLeft","forearmLeft","handLeft",
+        "upperLegRight","lowerLegRight","footRight","toeRight",
+        "upperLegLeft","lowerLegLeft","footLeft","toeLeft"
+    };
+    const vector<string> states = {
+        "px","vx","ax","jx","py","vy","ay","jy","pz","vz","az","jz"
+    };
+
+    for (int i = 0; i < NUM_JOINTS; i++)
+        for (int j = 0; j < STATES_PER_JOINT; j++) {
+            file << joints[i] << "_" << states[j];
+            if (i < NUM_JOINTS - 1 || j < STATES_PER_JOINT - 1) file << ",";
+        }
+    file << "\n";
+
+    file << setprecision(10);
+    for (const auto& row : data) {
+        for (size_t i = 0; i < row.size(); i++) {
+            file << row[i];
+            if (i < row.size() - 1) file << ",";
+        }
+        file << "\n";
+    }
+}
+
+int main() {
+    cout << " Extended Kalman Filter  (12-state)   " << endl;
+    cout << " State: [px,vx,ax,jx, py,vy,ay,jy,   " << endl;
+    cout << "         pz,vz,az,jz]^T               " << endl;
+    cout << " Total states: " << TOTAL_STATES << " (23 joints x 12)" << endl;
+    cout << " Measurement: spherical [r, θ, φ]     " << endl;
+
+
+    auto meas_cart = readCSV(NOISY_CSV);
+    auto true_vals = readCSV(TRUE_CSV);
+    cout << "Loaded " << meas_cart.size() << " time steps." << endl;
+
+    // Pre-convert all Cartesian measurements to spherical
+    cout << "Converting measurements to spherical coordinates..." << endl;
+    vector<vector<Spherical>> meas_sph(meas_cart.size());
+    for (size_t t = 0; t < meas_cart.size(); t++) {
+        meas_sph[t].resize(NUM_JOINTS);
+        for (int i = 0; i < NUM_JOINTS; i++) {
+            int idx = i * 3;
+            meas_sph[t][i] = cartToSph(meas_cart[t][idx],
+                meas_cart[t][idx + 1],
+                meas_cart[t][idx + 2]);
+        }
+    }
+
+    // Build F and Q
+    Mat12 F = createF(DT);
+    Mat12 Q = createQ(DT, 1.0);   // σ_j = 1.0 m/s³
+
+    // Initialise filters
+    vector<JointEKF> filters;
+    filters.reserve(NUM_JOINTS);
+    for (int i = 0; i < NUM_JOINTS; i++) {
+        filters.emplace_back(F, Q, 0.05);  // σ_cart = 0.05 m
+        int idx = i * 3;
+        filters[i].initialize(meas_cart[0][idx],
+            meas_cart[0][idx + 1],
+            meas_cart[0][idx + 2]);
+    }
+
+    vector<vector<double>> results;
+    results.reserve(meas_cart.size());
+
+    cout << "Running EKF (Joseph form, state-dependent R, CORDIC arctan2)..." << endl;
+
+    for (size_t t = 0; t < meas_cart.size(); t++) {
+        vector<double> state_full;
+        state_full.reserve(TOTAL_STATES);
+
+        for (int i = 0; i < NUM_JOINTS; i++) {
+            if (t > 0) {
+                filters[i].predict();
+                filters[i].update(meas_sph[t][i].r,
+                    meas_sph[t][i].theta,
+                    meas_sph[t][i].phi);
+            }
+            Vec12 s = filters[i].getState();
+            for (int j = 0; j < 12; j++) state_full.push_back(s.d[j]);
+        }
+
+        results.push_back(state_full);
+
+        if (t % 500 == 0 || t == meas_cart.size() - 1)
+            cout << "  Step " << t << " / " << meas_cart.size() << endl;
+    }
+
+    writeCSV(OUTPUT_CSV, results);
+
+    double err_noisy = 0.0, err_filt = 0.0;
+    for (size_t t = 0; t < meas_cart.size(); t++) {
+        double en = meas_cart[t][0] - true_vals[t][0];
+        double ef = results[t][0] - true_vals[t][0];
+        err_noisy += en * en;
+        err_filt += ef * ef;
+    }
+    double rmse_n = sqrt(err_noisy / meas_cart.size());
+    double rmse_f = sqrt(err_filt / meas_cart.size());
+
+    cout << "\nEKF Results (Pelvis X)" << endl;
+    cout << "  Noisy RMSE   : " << rmse_n << " m" << endl;
+    cout << "  Filtered RMSE: " << rmse_f << " m" << endl;
+    cout << "  Improvement  : " << ((rmse_n - rmse_f) / rmse_n * 100.0) << "%" << endl;
+    cout << "\nTotal states  : " << TOTAL_STATES << endl;
+    cout << "Output written: " << OUTPUT_CSV << endl;
+
+    return 0;
+}
